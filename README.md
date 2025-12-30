@@ -9,7 +9,11 @@ A set of videos made using [Motion Canvas](https://motioncanvas.io).
    ```shell
    npm install
    ```
-3. Run one of the available examples, for instance:
+3. Build the lezer-gdscript package:
+   ```shell
+   cd utils/lezer-gdscript && npm run build
+   ```
+4. Run one of the available examples, for instance:
    ```shell
    npm run smooth-parallax
    ```
