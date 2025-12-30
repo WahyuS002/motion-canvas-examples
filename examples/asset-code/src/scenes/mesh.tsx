@@ -18,21 +18,62 @@ import {
   easeInCubic,
   easeInOutCubic,
   easeOutCubic,
+  Ref,
+  RefArray,
   sequence,
+  ThreadGenerator,
   Vector2,
   waitTransition,
   waitUntil,
 } from '@motion-canvas/core';
+import type {Vector3} from 'three';
 import {Paper, RSCode, Tetrahedron} from '../nodes';
 import {Theme} from '../styles';
 import assetTiles from '../svg/asset-tiles.svg?raw';
 import executable from '../svg/executable.svg?raw';
 
-const container = document.createElement('div');
-container.innerHTML = assetTiles;
-const assetSVG = container.querySelector('svg')!;
-container.innerHTML = executable;
-const executableSVG = container.querySelector('svg')!;
+// ============================================================================
+// CONSTANTS & CONFIGURATION
+// ============================================================================
+
+const ANIMATION_CONFIG = {
+  // Durations
+  TILE_SCALE_DURATION: 0.4,
+  TILE_SCALE_STAGGER: 0.02,
+  CODE_SLIDE_DURATION: 0.6,
+  VERTEX_HIGHLIGHT_DURATION: 0.3,
+  COMPILE_DURATION: 0.6,
+
+  // Tetrahedron
+  TETRA_INITIAL_Y: 16,
+  TETRA_LINE_WIDTH: 8,
+  TETRA_INITIAL_RADIUS: 2,
+  TETRA_ZOOMED_RADIUS: 10,
+  TETRA_INITIAL_ORBIT: -90,
+  TETRA_ZOOMED_ORBIT: -196,
+  TETRA_ZOOMED_POSITION: [380, 60] as [number, number],
+
+  // Vertex markers
+  VERTEX_SIZE_SMALL: 8,
+  VERTEX_SIZE_LARGE: 32,
+  VERTEX_INDICES: [0, 1, 3],
+
+  // Executable compilation
+  EXEC_FINAL_POSITION: [80, 370] as [number, number],
+  EXEC_FINAL_SIZE: 160,
+
+  // SVG parsing
+  SVG_FLIP_THRESHOLD: 1100,
+  SVG_MIN_SIZE_FOR_PAPER: 100,
+  SVG_RECT_RADIUS: 8,
+  MAIN_RECT_INDEX: 5,
+};
+
+const EASING = {
+  scaleIn: easeOutCubic,
+  scaleOut: easeInCubic,
+  movement: easeInOutCubic,
+};
 
 const theme = {
   ...Theme,
@@ -42,80 +83,312 @@ const theme = {
   stroke: '#5c6664',
 };
 
+// ============================================================================
+// SVG PARSING SETUP
+// ============================================================================
+
+const container = document.createElement('div');
+container.innerHTML = assetTiles;
+const assetSVG = container.querySelector('svg')!;
+container.innerHTML = executable;
+const executableSVG = container.querySelector('svg')!;
+
+// ============================================================================
+// HELPER FUNCTIONS
+// ============================================================================
+
+/**
+ * Parse SVG elements and create Motion Canvas components.
+ * Handles rects, paths, and optional text elements.
+ */
+function parseSvgToRects(
+  svg: SVGSVGElement,
+  refs: RefArray<Rect>,
+  options: {
+    wrapper: Node;
+    usePaper?: boolean;
+    includeText?: boolean;
+    initialScale?: number;
+    fillColor?: string;
+    strokeColor?: string;
+  },
+) {
+  let currentParent: Rect | null = null;
+  let textRef: Ref<Txt> | null = null;
+
+  for (const element of svg.children) {
+    if (element instanceof SVGRectElement) {
+      const width = parseFloat(element.getAttribute('width')!);
+      const height = parseFloat(element.getAttribute('height')!);
+      const x = parseFloat(element.getAttribute('x')!) + width / 2;
+      const y = parseFloat(element.getAttribute('y')!) + height / 2;
+
+      const shouldFlip = x > ANIMATION_CONFIG.SVG_FLIP_THRESHOLD;
+      const usePaperComponent =
+        options.usePaper &&
+        width > ANIMATION_CONFIG.SVG_MIN_SIZE_FOR_PAPER &&
+        height > ANIMATION_CONFIG.SVG_MIN_SIZE_FOR_PAPER;
+
+      const Component = usePaperComponent ? Paper : Rect;
+
+      options.wrapper.add(
+        <Component
+          flip={shouldFlip}
+          ref={refs}
+          x={x}
+          y={y}
+          width={width}
+          height={height}
+          fill={options.fillColor ?? theme.bg}
+          radius={ANIMATION_CONFIG.SVG_RECT_RADIUS}
+          scale={options.initialScale ?? 0}
+        />,
+      );
+
+      currentParent = refs.at(-1)!;
+    } else if (element instanceof SVGPathElement) {
+      if (currentParent) {
+        currentParent.add(
+          <Path
+            position={currentParent.position().scale(-1)}
+            data={element.getAttribute('d')!}
+            fill={options.strokeColor ?? theme.stroke}
+          />,
+        );
+      }
+    } else if (options.includeText && element instanceof SVGTextElement) {
+      if (currentParent) {
+        const x = parseFloat(element.getAttribute('x')!) - currentParent.x();
+        const y =
+          parseFloat(element.getAttribute('y')!) - currentParent.y() - 10;
+
+        const txtNode = createRef<Txt>();
+        currentParent.add(
+          <Txt
+            ref={txtNode}
+            offsetX={-1}
+            height={40}
+            lineHeight={48}
+            fontFamily={'JetBrains Mono'}
+            fontWeight={700}
+            fontSize={28}
+            fill={'rgba(255, 255, 255, 0.6)'}
+            x={x}
+            y={y}
+          />,
+        );
+        textRef = txtNode;
+      }
+    }
+  }
+
+  return {textRef};
+}
+
+/**
+ * Format tetrahedron vertices as Rust array literal.
+ * Example output: [[  1.00,   0.00,   2.00]]
+ */
+function formatVertexData(tetrahedron: Tetrahedron): string {
+  const formatCoordinate = (value: number) => value.toFixed(2).padStart(5, ' ');
+
+  const formatVertex = (vertex: Vector3) =>
+    `[${[vertex.x, vertex.y, vertex.z].map(formatCoordinate).join(`, `)}]`;
+
+  const formattedLines = Tetrahedron.indices
+    .flatMap(face =>
+      face.map(i => {
+        const vertex = tetrahedron.vertices()[i];
+        return formatVertex(vertex);
+      }),
+    )
+    .map(line => '  ' + line)
+    .join(',\n');
+
+  return formattedLines + ',';
+}
+
+/**
+ * Vertex marker component that highlights during triangle drawing animation.
+ */
+function VertexMarker({
+  tetrahedron,
+  vertexIndex,
+  drawProgress,
+  progressThreshold,
+  activeColor,
+  inactiveColor,
+  size = ANIMATION_CONFIG.VERTEX_SIZE_SMALL,
+  bgColor,
+}: {
+  tetrahedron: Tetrahedron;
+  vertexIndex: number;
+  drawProgress: () => number;
+  progressThreshold: number;
+  activeColor: string;
+  inactiveColor: string;
+  size?: number;
+  bgColor: string;
+}) {
+  return (
+    <Circle
+      position={() => tetrahedron.projectedVertices()[vertexIndex]}
+      size={size}
+      lineWidth={8}
+      fill={bgColor}
+      stroke={() =>
+        drawProgress() > progressThreshold ? activeColor : inactiveColor
+      }
+    />
+  );
+}
+
+/**
+ * Animate highlighting of individual vertices with code synchronization.
+ */
+function* highlightVertex(
+  codeRef: Code,
+  vertexCircles: Circle[],
+  currentIndex: number,
+  codeLineNumber: number,
+  duration = ANIMATION_CONFIG.VERTEX_HIGHLIGHT_DURATION,
+) {
+  const animations: ThreadGenerator[] = [
+    codeRef.selection(lines(codeLineNumber), duration),
+    vertexCircles[currentIndex].size(
+      ANIMATION_CONFIG.VERTEX_SIZE_LARGE,
+      duration,
+    ),
+  ];
+
+  // Shrink previous vertex
+  if (currentIndex > 0) {
+    animations.push(
+      vertexCircles[currentIndex - 1].size(
+        ANIMATION_CONFIG.VERTEX_SIZE_SMALL,
+        duration,
+      ),
+    );
+  }
+
+  yield* all(...animations);
+}
+
+/**
+ * Animate compilation: code + data → executable.
+ * Two-phase animation: compress and reveal.
+ */
+function* animateCompilation(
+  execBox: Rect,
+  codeBox: Rect,
+  dataBox: Rect,
+  tetrahedron: Tetrahedron,
+  codeComponent: Code,
+  codeIcon: Rect,
+  label: Txt,
+  targets: {execSize: Vector2; data: Vector2; code: Vector2},
+) {
+  const DURATION = ANIMATION_CONFIG.COMPILE_DURATION;
+
+  // Phase 1: Compress code and data into executable
+  yield* all(
+    // Executable box
+    execBox.size(targets.execSize, DURATION, EASING.scaleOut),
+    execBox.fill(theme.bg, DURATION / 2, EASING.scaleOut),
+
+    // Reset tetrahedron
+    tetrahedron.radius(
+      ANIMATION_CONFIG.TETRA_INITIAL_RADIUS,
+      DURATION,
+      EASING.scaleOut,
+    ),
+    tetrahedron.orbit(
+      ANIMATION_CONFIG.TETRA_INITIAL_ORBIT,
+      DURATION,
+      EASING.scaleOut,
+    ),
+
+    // Code transformation
+    codeBox.position(
+      targets.data,
+      DURATION,
+      EASING.scaleOut,
+      Vector2.createArcLerp(true),
+    ),
+    codeComponent.scale(
+      0.2,
+      DURATION,
+      EASING.scaleOut,
+      Vector2.createArcLerp(true, 2),
+    ),
+    codeComponent.opacity(0, DURATION, EASING.scaleOut),
+    codeIcon.opacity(1, DURATION, EASING.scaleOut),
+
+    // Data transformation
+    dataBox.position(
+      targets.code,
+      DURATION,
+      EASING.scaleOut,
+      Vector2.createArcLerp(true, 2),
+    ),
+  );
+
+  codeBox.clip(true);
+  dataBox.clip(true);
+
+  // Phase 2: Reveal executable contents
+  yield* all(
+    codeBox.childAs<Circle>(0).scale(1, 0.3, EASING.scaleIn),
+    dataBox.childAs<Circle>(0).scale(1, 0.3, EASING.scaleIn),
+    label.text('EXECUTABLE FILE', 0.3, EASING.scaleIn),
+  );
+}
+
+// ============================================================================
+// SCENE
+// ============================================================================
+
 export default makeScene2D(function* (view) {
   const rects = createRefArray<Rect>();
   const wrapper = <Node position={view.size().div(-2)} />;
   view.fill(theme.bgDark);
   view.add(wrapper);
 
-  for (const rect of assetSVG.children) {
-    if (rect instanceof SVGRectElement) {
-      const width = parseFloat(rect.getAttribute('width'));
-      const height = parseFloat(rect.getAttribute('height'));
-      const x = parseFloat(rect.getAttribute('x')) + width / 2;
-      const y = parseFloat(rect.getAttribute('y')) + height / 2;
-
-      const flip = x > 1100;
-      const Klass = width > 100 && height > 100 ? Paper : Rect;
-
-      wrapper.add(
-        <Klass
-          flip={flip}
-          ref={rects}
-          x={x}
-          y={y}
-          width={width}
-          height={height}
-          fill={theme.bg}
-          radius={8}
-          scale={0}
-        />,
-      );
-    } else {
-      const parent = rects.at(-1);
-      parent.add(
-        <Path
-          position={parent.position().scale(-1)}
-          data={rect.getAttribute('d')}
-          fill={theme.stroke}
-        />,
-      );
-    }
-  }
+  // Parse asset tiles SVG into rects
+  parseSvgToRects(assetSVG, rects, {
+    wrapper,
+    usePaper: true,
+    initialScale: 0,
+    fillColor: theme.bg,
+    strokeColor: theme.stroke,
+  });
 
   const tetra = createRef<Tetrahedron>();
-  const mainRect = rects[5];
+  const mainRect = rects[ANIMATION_CONFIG.MAIN_RECT_INDEX];
   mainRect.add(
     <Tetrahedron
-      y={16}
+      y={ANIMATION_CONFIG.TETRA_INITIAL_Y}
       ref={tetra}
-      lineWidth={8}
+      lineWidth={ANIMATION_CONFIG.TETRA_LINE_WIDTH}
       stroke={theme.stroke}
-      radius={2}
-      orbit={-90}
+      radius={ANIMATION_CONFIG.TETRA_INITIAL_RADIUS}
+      orbit={ANIMATION_CONFIG.TETRA_INITIAL_ORBIT}
     />,
   );
 
   rects.reverse();
   yield* waitTransition(2.1);
-  yield* sequence(0.02, ...rects.map(rect => rect.scale(1, 0.4, easeOutCubic)));
+  yield* sequence(
+    ANIMATION_CONFIG.TILE_SCALE_STAGGER,
+    ...rects.map(rect =>
+      rect.scale(1, ANIMATION_CONFIG.TILE_SCALE_DURATION, EASING.scaleIn),
+    ),
+  );
 
   yield* waitUntil('zoom_mesh');
 
   const code = createRef<Code>();
-  const data = Code.createSignal(
-    Tetrahedron.indices
-      .flatMap(face =>
-        face.map(i => {
-          const vertex = tetra().vertices()[i];
-          return `[${[vertex.x, vertex.y, vertex.z]
-            .map(v => v.toFixed(2).padStart(5, ' '))
-            .join(`, `)}]`;
-        }),
-      )
-      .map(line => '  ' + line)
-      .join(',\n') + ',',
-  );
+  const data = Code.createSignal(formatVertexData(tetra()));
 
   view.add(
     <RSCode
@@ -129,14 +402,23 @@ export default makeScene2D(function* (view) {
   rects.reverse();
   tetra().reparent(view);
   yield* all(
-    tetra().orbit(-196, 1.2),
-    tetra().radius(10, 1.2),
-    tetra().position([380, 60], 1.2),
-    sequence(0.02, ...rects.map(rect => rect.scale(0, 0.4, easeInCubic))),
+    tetra().orbit(ANIMATION_CONFIG.TETRA_ZOOMED_ORBIT, 1.2),
+    tetra().radius(ANIMATION_CONFIG.TETRA_ZOOMED_RADIUS, 1.2),
+    tetra().position(ANIMATION_CONFIG.TETRA_ZOOMED_POSITION, 1.2),
+    sequence(
+      ANIMATION_CONFIG.TILE_SCALE_STAGGER,
+      ...rects.map(rect =>
+        rect.scale(0, ANIMATION_CONFIG.TILE_SCALE_DURATION, EASING.scaleOut),
+      ),
+    ),
   );
 
   yield* waitUntil('show_code');
-  yield* code().x(view.width() / -2 + 160, 0.6, easeOutCubic);
+  yield* code().x(
+    view.width() / -2 + 160,
+    ANIMATION_CONFIG.CODE_SLIDE_DURATION,
+    EASING.scaleIn,
+  );
 
   yield* waitUntil('highlight_face');
   const triangle = createRef<Line>();
@@ -144,7 +426,7 @@ export default makeScene2D(function* (view) {
   tetra().add(
     <Line
       ref={triangle}
-      lineWidth={8}
+      lineWidth={ANIMATION_CONFIG.TETRA_LINE_WIDTH}
       lineCap={'round'}
       lineJoin={'round'}
       stroke={theme.main}
@@ -158,12 +440,12 @@ export default makeScene2D(function* (view) {
     />,
   );
   tetra().add(
-    [0, 1, 3].map((i, index) => (
+    ANIMATION_CONFIG.VERTEX_INDICES.map((i, index) => (
       <Circle
         ref={vertices}
         position={() => tetra().projectedVertices()[i]}
-        size={8}
-        lineWidth={8}
+        size={ANIMATION_CONFIG.VERTEX_SIZE_SMALL}
+        lineWidth={ANIMATION_CONFIG.TETRA_LINE_WIDTH}
         fill={theme.bgDark}
         stroke={() => (triangle().end() > index / 3 ? theme.main : '#666')}
       />
@@ -173,28 +455,23 @@ export default makeScene2D(function* (view) {
   yield* all(triangle().end(1, 0.6), code().selection(lines(4, 6), 0.6));
 
   yield* waitUntil('vertex_1');
-  yield* all(vertices[0].size(32, 0.3), code().selection(lines(4), 0.3));
+  yield* highlightVertex(code(), vertices, 0, 4);
 
   yield* waitUntil('vertex_2');
-  yield* all(
-    vertices[0].size(8, 0.3),
-    vertices[1].size(32, 0.3),
-    code().selection(lines(5), 0.3),
-  );
+  yield* highlightVertex(code(), vertices, 1, 5);
 
   yield* waitUntil('vertex_3');
-  yield* all(
-    vertices[1].size(8, 0.3),
-    vertices[2].size(32, 0.3),
-    code().selection(lines(6), 0.3),
-  );
+  yield* highlightVertex(code(), vertices, 2, 6);
 
   yield* waitUntil('structure');
   yield* all(
     code().code.prepend(0.4)`const MESH: [[f32; 3]; 12] = `,
     code().selection(lines(0), 0.4),
-    vertices[2].size(8, 0.3),
-    triangle().end(0, 0.3),
+    vertices[2].size(
+      ANIMATION_CONFIG.VERTEX_SIZE_SMALL,
+      ANIMATION_CONFIG.VERTEX_HIGHLIGHT_DURATION,
+    ),
+    triangle().end(0, ANIMATION_CONFIG.VERTEX_HIGHLIGHT_DURATION),
   );
   vertices.forEach(v => v.remove());
   triangle().remove();
@@ -226,54 +503,32 @@ fn render_mesh(matrix: &Mat4) {
   yield* code().selection(code().findAllRanges('MESH'), 0.4);
 
   const exec = createRefArray<Rect>();
-  const label = createRef<Txt>();
 
-  for (const rect of executableSVG.children) {
-    if (rect instanceof SVGRectElement) {
-      const width = parseFloat(rect.getAttribute('width'));
-      const height = parseFloat(rect.getAttribute('height'));
-      const x = parseFloat(rect.getAttribute('x')) + width / 2;
-      const y = parseFloat(rect.getAttribute('y')) + height / 2;
+  // Parse executable SVG into rects
+  const {textRef: labelRef} = parseSvgToRects(executableSVG, exec, {
+    wrapper,
+    usePaper: false,
+    includeText: true,
+    initialScale: 1,
+    fillColor: theme.bg,
+    strokeColor: '#666',
+  });
+  const label = labelRef!;
 
-      wrapper.add(
-        <Rect ref={exec} x={x} y={y} width={width} height={height} radius={8}>
-          <Circle
-            scale={0}
-            size={Vector2.magnitude(width, height)}
-            fill={theme.bgDark}
-          />
-        </Rect>,
-      );
-    } else if (rect instanceof SVGTextElement) {
-      const parent = exec.at(-1);
-      const x = parseFloat(rect.getAttribute('x')) - parent.x();
-      const y = parseFloat(rect.getAttribute('y')) - parent.y() - 10;
-      parent.add(
-        <Txt
-          ref={label}
-          offsetX={-1}
-          height={40}
-          lineHeight={48}
-          fontFamily={'JetBrains Mono'}
-          fontWeight={700}
-          fontSize={28}
-          fill={'rgba(255, 255, 255, 0.6)'}
-          x={x}
-          y={y}
+  // Add inner circles for later animation
+  exec.forEach((rect, index) => {
+    if (index < 3) {
+      // Only first 3 rects need circles
+      rect.add(
+        <Circle
+          scale={0}
+          size={Vector2.magnitude(rect.width(), rect.height())}
+          fill={theme.bgDark}
         />,
       );
-    } else if (rect instanceof SVGPathElement) {
-      const parent = exec.at(-1);
-      parent.add(
-        <Path
-          position={parent.position().scale(-1)}
-          data={rect.getAttribute('d')}
-          fill={'#666'}
-        />,
-      );
-    } else {
     }
-  }
+  });
+
   const execBox = exec[0];
   const codeBox = exec[1];
   const dataBox = exec[2];
@@ -296,34 +551,20 @@ fn render_mesh(matrix: &Mat4) {
 
   yield* waitUntil('compile');
 
-  yield* all(
-    execBox.size(execSize, 0.6, easeInCubic),
-    execBox.fill(theme.bg, 0.3, easeInCubic),
-    tetra().radius(2, 0.6, easeInCubic),
-    tetra().orbit(-90, 0.6, easeInCubic),
-    codeBox.position(targetData, 0.6, easeInCubic, Vector2.createArcLerp(true)),
-    code().scale(0.2, 0.6, easeInCubic, Vector2.createArcLerp(true, 2)),
-    code().opacity(0, 0.6, easeInCubic),
-    codeIcon.opacity(1, 0.6, easeInCubic),
-    dataBox.position(
-      targetCode,
-      0.6,
-      easeInCubic,
-      Vector2.createArcLerp(true, 2),
-    ),
-  );
-  codeBox.clip(true);
-  dataBox.clip(true);
-  // exec[0].childAs<Circle>(0).fill(DataColors.stroke);
-  // exec[1].childAs<Circle>(0).fill(CodeColors.stroke);
-  yield* all(
-    // tetra().stroke(theme.stroke, 0.3, easeOutCubic),
-    // ...codeIcon
-    //   .childrenAs<Path>()
-    //   .map(p => p.fill(theme.main, 0.3, easeOutCubic)),
-    codeBox.childAs(0).scale(1, 0.3, easeOutCubic),
-    dataBox.childAs(0).scale(1, 0.3, easeOutCubic),
-    label().text('EXECUTABLE FILE', 0.3, easeOutCubic),
+  // Animate compilation: code + data → executable
+  yield* animateCompilation(
+    execBox,
+    codeBox,
+    dataBox,
+    tetra(),
+    code(),
+    codeIcon,
+    label(),
+    {
+      execSize: execSize,
+      data: targetData,
+      code: targetCode,
+    },
   );
 
   execBox.childAs(0).remove();
@@ -337,8 +578,6 @@ fn render_mesh(matrix: &Mat4) {
 
   yield* waitUntil('next');
   execBox.moveOffset(Vector2.topLeft);
-  const target = [80, 370];
-  const targetSize = 160;
   tetra().size(300);
   yield* all(
     // bg: '#241a1a',
@@ -348,15 +587,15 @@ fn render_mesh(matrix: &Mat4) {
     codeBox.childAs<Circle>(0).fill('#0f0a0a', 0.6),
     dataBox.childAs<Circle>(0).fill('#0f0a0a', 0.6),
     execBox.position(
-      target,
+      ANIMATION_CONFIG.EXEC_FINAL_POSITION,
       0.6,
-      easeInOutCubic,
+      EASING.movement,
       Vector2.createArcLerp(true, 2),
     ),
     execBox.size(
-      targetSize,
+      ANIMATION_CONFIG.EXEC_FINAL_SIZE,
       0.6,
-      easeInOutCubic,
+      EASING.movement,
       Vector2.createArcLerp(true, 2),
     ),
     execBox.padding(20, 0.6),
